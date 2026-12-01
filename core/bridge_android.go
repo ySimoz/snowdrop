@@ -173,6 +173,9 @@ func SendFileToPeer(peerIP string, fileDescriptor int, fileName string, fileSize
 		}
 		defer file.Close()
 
+		// Probe direct UDP path concurrently while hashing the source file.
+		warmDone := eng.startWarmPeerPath(peerIP)
+
 		// Compute SHA-256
 		hasher := sha256.New()
 		buf := make([]byte, BufferSize)
@@ -188,12 +191,14 @@ func SendFileToPeer(peerIP string, fileDescriptor int, fileName string, fileSize
 			return
 		}
 
-		if eng.tsServer == nil {
+		eng.waitWarmPeerPath(warmDone, 800*time.Millisecond)
+
+		client := eng.transferHTTPClient()
+		if client == nil {
 			eng.transfers.notifyComplete(transferID, false, "tsnet server not ready")
 			return
 		}
 
-		client := eng.tsServer.HTTPClient()
 		sanitizedName := sanitizeHostname(eng.config.DeviceName)
 		serverHostname := fmt.Sprintf("snowdrop-%s", sanitizedName)
 		_ = eng.transfers.SendStream(
@@ -259,6 +264,9 @@ func SendBatchToPeer(peerIP string, batchID string, filesJSON string) {
 			return
 		}
 
+		// Probe direct UDP path concurrently while hashing batch sources.
+		warmDone := eng.startWarmPeerPath(peerIP)
+
 		var sources []BatchSendSource
 		for i, it := range items {
 			if i >= len(filesToClose) {
@@ -289,12 +297,14 @@ func SendBatchToPeer(peerIP string, batchID string, filesJSON string) {
 			})
 		}
 
-		if eng.tsServer == nil {
+		eng.waitWarmPeerPath(warmDone, 800*time.Millisecond)
+
+		client := eng.transferHTTPClient()
+		if client == nil {
 			eng.transfers.notifyComplete(batchID, false, "tsnet server not ready")
 			return
 		}
 
-		client := eng.tsServer.HTTPClient()
 		sanitizedName := sanitizeHostname(eng.config.DeviceName)
 		serverHostname := fmt.Sprintf("snowdrop-%s", sanitizedName)
 

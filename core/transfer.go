@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,18 +48,74 @@ type BatchSendSource struct {
 
 // TransferManager coordinates incoming and outgoing transfers
 type TransferManager struct {
-	config     *EngineConfig
+	config        *EngineConfig
 	trustStore    *TrustStore
 	whoIsResolver WhoIsResolver
 	mu            sync.RWMutex
 	pending       map[string]*TransferRequest
 	batches       map[string]*BatchSession
+	parallel      map[string]*parallelReceiveSession
 	approvals     map[string]chan int
 	cancels       map[string]context.CancelFunc
 	activeCnt     int
 }
 
+type parallelReceiveSession struct {
+	key          string
+	notifyID     string
+	isBatch      bool
+	batchID      string
+	fileID       string
+	fileName     string
+	fileSize     int64
+	expectedHash string
+	tempPath     string
+	tempFile     *os.File
+	ioMu         sync.RWMutex
+	closed       bool
+	received     atomic.Int64
+	progressMu   sync.Mutex
+	throttle     progressThrottle
+	ctx          context.Context
+	cancel       context.CancelFunc
+	notifyOnce   sync.Once
+	createdAt    time.Time
+	batchFileIdx int
+	batchTotal   int
+	batchBytes   int64
+	batchBase    int64
+}
+
+func (s *parallelReceiveSession) abort(removeFile bool) {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.ioMu.Lock()
+	s.closed = true
+	if s.tempFile != nil {
+		_ = s.tempFile.Close()
+		s.tempFile = nil
+	}
+	if removeFile && s.tempPath != "" {
+		_ = os.Remove(s.tempPath)
+	}
+	s.ioMu.Unlock()
+}
+
 const defaultPendingTTL = 15 * time.Minute
+
+type progressThrottle struct {
+	interval time.Duration
+	lastEmit time.Time
+}
+
+func (pt *progressThrottle) shouldEmit(now time.Time, current, total int64) bool {
+	if pt.lastEmit.IsZero() || (total > 0 && current >= total) || now.Sub(pt.lastEmit) >= pt.interval {
+		pt.lastEmit = now
+		return true
+	}
+	return false
+}
 
 func (tm *TransferManager) pruneExpiredLocked(now time.Time, ttl time.Duration) {
 	for id, req := range tm.pending {
@@ -68,6 +126,16 @@ func (tm *TransferManager) pruneExpiredLocked(now time.Time, ttl time.Duration) 
 	for id, batch := range tm.batches {
 		if now.Sub(batch.CreatedAt) > ttl {
 			delete(tm.batches, id)
+		}
+	}
+	for key, sess := range tm.parallel {
+		if now.Sub(sess.createdAt) > ttl {
+			delete(tm.parallel, key)
+			delete(tm.cancels, sess.notifyID)
+			if sess.fileID != "" {
+				delete(tm.cancels, sess.fileID)
+			}
+			sess.abort(true)
 		}
 	}
 }
@@ -113,6 +181,7 @@ func NewTransferManager(cfg *EngineConfig, ts ...*TrustStore) *TransferManager {
 		trustStore: store,
 		pending:    make(map[string]*TransferRequest),
 		batches:    make(map[string]*BatchSession),
+		parallel:   make(map[string]*parallelReceiveSession),
 		approvals:  make(map[string]chan int),
 		cancels:    make(map[string]context.CancelFunc),
 	}
@@ -301,6 +370,7 @@ func (tm *TransferManager) Router(nodeID string) http.Handler {
 		tm.pending[transferID] = req
 		tm.mu.Unlock()
 
+		w.Header().Set(HeaderParallelSupported, "1")
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -459,6 +529,7 @@ func (tm *TransferManager) Router(nodeID string) http.Handler {
 		tm.batches[manifest.BatchID] = session
 		tm.mu.Unlock()
 
+		w.Header().Set(HeaderParallelSupported, "1")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -534,8 +605,10 @@ func (tm *TransferManager) Router(nodeID string) http.Handler {
 			}
 			defer cleanupPart()
 
+			bufWriter := bufio.NewWriterSize(tempFile, BufferSize)
 			hasher := sha256.New()
 			buf := make([]byte, BufferSize)
+			throttle := progressThrottle{interval: ProgressThrottleInterval}
 			var transferred int64
 
 			for {
@@ -552,7 +625,7 @@ func (tm *TransferManager) Router(nodeID string) http.Handler {
 
 				n, readErr := r.Body.Read(buf)
 				if n > 0 {
-					if _, writeErr := tempFile.Write(buf[:n]); writeErr != nil {
+					if _, writeErr := bufWriter.Write(buf[:n]); writeErr != nil {
 						cleanupPart()
 						msg := fmt.Sprintf("failed writing stream: %v", writeErr)
 						if tm.config.OnTransferComplete != nil {
@@ -564,21 +637,22 @@ func (tm *TransferManager) Router(nodeID string) http.Handler {
 					hasher.Write(buf[:n])
 					transferred += int64(n)
 
-					currentBatchBytes := batchTransferredBase + transferred
-					if tm.config.OnBatchProgress != nil {
-						tm.config.OnBatchProgress(
-							batchID,
-							batchFileIndex,
-							totalBatchFiles,
-							fileItem.FileName,
-							transferred,
-							fileItem.FileSize,
-							currentBatchBytes,
-							batchTotalBytes,
-						)
-					}
-					if tm.config.OnProgress != nil {
-						tm.config.OnProgress(batchID, currentBatchBytes, batchTotalBytes)
+					if throttle.shouldEmit(time.Now(), transferred, fileItem.FileSize) {
+						currentBatchBytes := batchTransferredBase + transferred
+						if tm.config.OnBatchProgress != nil {
+							tm.config.OnBatchProgress(
+								batchID,
+								batchFileIndex,
+								totalBatchFiles,
+								fileItem.FileName,
+								transferred,
+								fileItem.FileSize,
+								currentBatchBytes,
+								batchTotalBytes,
+							)
+						} else if tm.config.OnProgress != nil {
+							tm.config.OnProgress(batchID, currentBatchBytes, batchTotalBytes)
+						}
 					}
 				}
 
@@ -596,7 +670,24 @@ func (tm *TransferManager) Router(nodeID string) http.Handler {
 				}
 			}
 
-			_ = tempFile.Close()
+			if flushErr := bufWriter.Flush(); flushErr != nil {
+				cleanupPart()
+				msg := fmt.Sprintf("failed flushing stream: %v", flushErr)
+				if tm.config.OnTransferComplete != nil {
+					tm.config.OnTransferComplete(batchID, false, msg)
+				}
+				http.Error(w, msg, http.StatusInternalServerError)
+				return
+			}
+			if closeErr := tempFile.Close(); closeErr != nil {
+				_ = os.Remove(tempPath)
+				msg := fmt.Sprintf("failed closing temp file: %v", closeErr)
+				if tm.config.OnTransferComplete != nil {
+					tm.config.OnTransferComplete(batchID, false, msg)
+				}
+				http.Error(w, msg, http.StatusInternalServerError)
+				return
+			}
 
 			calcHash := hex.EncodeToString(hasher.Sum(nil))
 			if subtle.ConstantTimeCompare([]byte(calcHash), []byte(fileItem.SHA256)) != 1 {
@@ -692,8 +783,10 @@ func (tm *TransferManager) Router(nodeID string) http.Handler {
 		}
 		defer cleanupPart()
 
+		bufWriter := bufio.NewWriterSize(tempFile, BufferSize)
 		hasher := sha256.New()
 		buf := make([]byte, BufferSize)
+		throttle := progressThrottle{interval: ProgressThrottleInterval}
 		var transferred int64
 
 		for {
@@ -710,7 +803,7 @@ func (tm *TransferManager) Router(nodeID string) http.Handler {
 
 			n, readErr := r.Body.Read(buf)
 			if n > 0 {
-				if _, writeErr := tempFile.Write(buf[:n]); writeErr != nil {
+				if _, writeErr := bufWriter.Write(buf[:n]); writeErr != nil {
 					cleanupPart()
 					msg := fmt.Sprintf("failed writing stream: %v", writeErr)
 					if tm.config.OnTransferComplete != nil {
@@ -721,7 +814,7 @@ func (tm *TransferManager) Router(nodeID string) http.Handler {
 				}
 				hasher.Write(buf[:n])
 				transferred += int64(n)
-				if tm.config.OnProgress != nil {
+				if tm.config.OnProgress != nil && throttle.shouldEmit(time.Now(), transferred, req.FileSize) {
 					tm.config.OnProgress(transferID, transferred, req.FileSize)
 				}
 			}
@@ -740,7 +833,24 @@ func (tm *TransferManager) Router(nodeID string) http.Handler {
 			}
 		}
 
-		_ = tempFile.Close()
+		if flushErr := bufWriter.Flush(); flushErr != nil {
+			cleanupPart()
+			msg := fmt.Sprintf("failed flushing stream: %v", flushErr)
+			if tm.config.OnTransferComplete != nil {
+				tm.config.OnTransferComplete(transferID, false, msg)
+			}
+			http.Error(w, msg, http.StatusInternalServerError)
+			return
+		}
+		if closeErr := tempFile.Close(); closeErr != nil {
+			_ = os.Remove(tempPath)
+			msg := fmt.Sprintf("failed closing temp file: %v", closeErr)
+			if tm.config.OnTransferComplete != nil {
+				tm.config.OnTransferComplete(transferID, false, msg)
+			}
+			http.Error(w, msg, http.StatusInternalServerError)
+			return
+		}
 
 		calcHash := hex.EncodeToString(hasher.Sum(nil))
 		if subtle.ConstantTimeCompare([]byte(calcHash), []byte(req.SHA256)) != 1 {
@@ -766,6 +876,256 @@ func (tm *TransferManager) Router(nodeID string) http.Handler {
 		if tm.config.OnTransferComplete != nil {
 			tm.config.OnTransferComplete(transferID, true, destPath)
 		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mux.HandleFunc("POST /v1/transfer/chunk", func(w http.ResponseWriter, r *http.Request) {
+		batchID := r.Header.Get(HeaderBatchID)
+		transferID := r.Header.Get(HeaderTransferID)
+		fileID := r.Header.Get(HeaderFileID)
+		if batchID != "" && fileID == "" {
+			fileID = transferID
+		}
+
+		offset, offErr := strconv.ParseInt(r.Header.Get(HeaderChunkOffset), 10, 64)
+		length, lenErr := strconv.ParseInt(r.Header.Get(HeaderChunkLength), 10, 64)
+		if offErr != nil || lenErr != nil || offset < 0 || length <= 0 {
+			http.Error(w, "invalid chunk offset or length", http.StatusBadRequest)
+			return
+		}
+
+		var key string
+		if batchID != "" {
+			if fileID == "" {
+				http.Error(w, "missing file ID for batch chunk", http.StatusBadRequest)
+				return
+			}
+			key = batchID + "/" + fileID
+		} else {
+			if transferID == "" {
+				http.Error(w, "missing transfer ID", http.StatusBadRequest)
+				return
+			}
+			key = transferID
+		}
+
+		sess, errMsg, statusCode := tm.getOrCreateParallelSession(key, batchID, fileID, transferID, offset, length)
+		if sess == nil {
+			http.Error(w, errMsg, statusCode)
+			return
+		}
+
+		buf := make([]byte, BufferSize)
+		var written int64
+		limited := io.LimitReader(r.Body, length+1)
+
+		for {
+			select {
+			case <-sess.ctx.Done():
+				tm.failParallelSession(sess, "transfer canceled")
+				http.Error(w, "transfer canceled", http.StatusRequestTimeout)
+				return
+			case <-r.Context().Done():
+				tm.failParallelSession(sess, "transfer canceled")
+				http.Error(w, "transfer canceled", http.StatusRequestTimeout)
+				return
+			default:
+			}
+
+			n, readErr := limited.Read(buf)
+			if n > 0 {
+				if written+int64(n) > length {
+					msg := "chunk payload exceeds declared length"
+					tm.failParallelSession(sess, msg)
+					http.Error(w, msg, http.StatusBadRequest)
+					return
+				}
+				sess.ioMu.RLock()
+				tf := sess.tempFile
+				isClosed := sess.closed
+				var writeErr error
+				if !isClosed && tf != nil {
+					_, writeErr = tf.WriteAt(buf[:n], offset+written)
+				}
+				sess.ioMu.RUnlock()
+
+				if isClosed || tf == nil {
+					http.Error(w, "transfer canceled", http.StatusRequestTimeout)
+					return
+				}
+				if writeErr != nil {
+					msg := fmt.Sprintf("failed writing chunk: %v", writeErr)
+					tm.failParallelSession(sess, msg)
+					http.Error(w, msg, http.StatusInternalServerError)
+					return
+				}
+
+				written += int64(n)
+				sess.received.Add(int64(n))
+
+				sess.progressMu.Lock()
+				totalNow := min(sess.received.Load(), sess.fileSize)
+				shouldEmit := sess.throttle.shouldEmit(time.Now(), totalNow, sess.fileSize)
+				if shouldEmit {
+					if sess.isBatch {
+						currentBatchBytes := sess.batchBase + totalNow
+						if tm.config.OnBatchProgress != nil {
+							tm.config.OnBatchProgress(
+								sess.batchID,
+								sess.batchFileIdx,
+								sess.batchTotal,
+								sess.fileName,
+								totalNow,
+								sess.fileSize,
+								currentBatchBytes,
+								sess.batchBytes,
+							)
+						} else if tm.config.OnProgress != nil {
+							tm.config.OnProgress(sess.batchID, currentBatchBytes, sess.batchBytes)
+						}
+					} else if tm.config.OnProgress != nil {
+						tm.config.OnProgress(sess.notifyID, totalNow, sess.fileSize)
+					}
+				}
+				sess.progressMu.Unlock()
+			}
+
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					break
+				}
+				msg := fmt.Sprintf("failed reading chunk: %v", readErr)
+				tm.failParallelSession(sess, msg)
+				http.Error(w, msg, http.StatusBadRequest)
+				return
+			}
+		}
+
+		if written != length {
+			msg := fmt.Sprintf("truncated chunk: expected %d bytes, got %d", length, written)
+			tm.failParallelSession(sess, msg)
+			http.Error(w, msg, http.StatusBadRequest)
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mux.HandleFunc("POST /v1/transfer/commit", func(w http.ResponseWriter, r *http.Request) {
+		batchID := r.Header.Get(HeaderBatchID)
+		transferID := r.Header.Get(HeaderTransferID)
+		fileID := r.Header.Get(HeaderFileID)
+		if batchID != "" && fileID == "" {
+			fileID = transferID
+		}
+
+		var key string
+		if batchID != "" {
+			if fileID == "" {
+				http.Error(w, "missing file ID for batch commit", http.StatusBadRequest)
+				return
+			}
+			key = batchID + "/" + fileID
+		} else {
+			if transferID == "" {
+				http.Error(w, "missing transfer ID", http.StatusBadRequest)
+				return
+			}
+			key = transferID
+		}
+
+		tm.mu.Lock()
+		sess, ok := tm.parallel[key]
+		if !ok {
+			tm.mu.Unlock()
+			http.Error(w, "parallel transfer session not found", http.StatusNotFound)
+			return
+		}
+		delete(tm.parallel, key)
+		delete(tm.cancels, sess.notifyID)
+		if sess.fileID != "" {
+			delete(tm.cancels, sess.fileID)
+		}
+		tm.mu.Unlock()
+
+		notifyFailure := func(msg string, status int) {
+			sess.abort(true)
+			sess.notifyOnce.Do(func() {
+				if tm.config.OnTransferComplete != nil {
+					tm.config.OnTransferComplete(sess.notifyID, false, msg)
+				}
+			})
+			http.Error(w, msg, status)
+		}
+
+		if got := sess.received.Load(); got != sess.fileSize {
+			notifyFailure(fmt.Sprintf("incomplete file: expected %d bytes, got %d", sess.fileSize, got), http.StatusBadRequest)
+			return
+		}
+
+		sess.ioMu.Lock()
+		sess.closed = true
+		var closeErr error
+		if sess.tempFile != nil {
+			closeErr = sess.tempFile.Close()
+			sess.tempFile = nil
+		}
+		sess.ioMu.Unlock()
+		if closeErr != nil {
+			notifyFailure(fmt.Sprintf("failed closing temp file: %v", closeErr), http.StatusInternalServerError)
+			return
+		}
+
+		calcHash, err := computeFileSHA256(sess.tempPath)
+		if err != nil {
+			notifyFailure(fmt.Sprintf("failed hashing temp file: %v", err), http.StatusInternalServerError)
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(calcHash), []byte(sess.expectedHash)) != 1 {
+			notifyFailure(fmt.Sprintf("hash mismatch: expected %s, got %s", sess.expectedHash, calcHash), http.StatusBadRequest)
+			return
+		}
+
+		destPath := resolveUniquePath(tm.downloadDir(), sess.fileName)
+		if err := os.Rename(sess.tempPath, destPath); err != nil {
+			notifyFailure(fmt.Sprintf("failed moving file to destination: %v", err), http.StatusInternalServerError)
+			return
+		}
+
+		if sess.isBatch {
+			if tm.config.OnBatchFileReceived != nil {
+				tm.config.OnBatchFileReceived(sess.batchID, sess.batchFileIdx, sess.batchTotal, sess.fileName, destPath)
+			}
+
+			tm.mu.Lock()
+			isAllDone := false
+			if batch, bOk := tm.batches[sess.batchID]; bOk {
+				delete(batch.FilesRemaining, sess.fileID)
+				batch.TransferredBytes += sess.fileSize
+				batch.FileIndex++
+				batch.CompletedFiles++
+				isAllDone = len(batch.FilesRemaining) == 0
+				if isAllDone {
+					delete(tm.batches, sess.batchID)
+				}
+			}
+			tm.mu.Unlock()
+
+			if isAllDone {
+				sess.notifyOnce.Do(func() {
+					if tm.config.OnTransferComplete != nil {
+						tm.config.OnTransferComplete(sess.batchID, true, destPath)
+					}
+				})
+			}
+		} else {
+			sess.notifyOnce.Do(func() {
+				if tm.config.OnTransferComplete != nil {
+					tm.config.OnTransferComplete(sess.notifyID, true, destPath)
+				}
+			})
+		}
+
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -814,12 +1174,25 @@ func (tm *TransferManager) SendStream(
 		tm.notifyComplete(transferID, false, err.Error())
 		return err
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("peer rejected transfer: HTTP %d", resp.StatusCode)
 		tm.notifyComplete(transferID, false, err.Error())
 		return err
+	}
+
+	parallelSupported := resp.Header.Get(HeaderParallelSupported) == "1"
+	if parallelSupported && fileSize >= ParallelMinFileSize {
+		if ra, ok := reader.(io.ReaderAt); ok {
+			if err := tm.sendFileParallel(ctx, client, targetBase, ra, fileSize, transferID, "", "", fileName, 1, 1, 0, fileSize); err != nil {
+				tm.notifyComplete(transferID, false, err.Error())
+				return err
+			}
+			tm.notifyComplete(transferID, true, "")
+			return nil
+		}
 	}
 
 	// Step 2: Stream content
@@ -829,6 +1202,7 @@ func (tm *TransferManager) SendStream(
 		total:      fileSize,
 		transferID: transferID,
 		onProgress: tm.config.OnProgress,
+		throttle:   progressThrottle{interval: ProgressThrottleInterval},
 	}
 
 	streamReq, err := http.NewRequestWithContext(ctx, http.MethodPost, streamURL, pw)
@@ -853,6 +1227,7 @@ func (tm *TransferManager) SendStream(
 		tm.notifyComplete(transferID, false, err.Error())
 		return err
 	}
+	_, _ = io.Copy(io.Discard, streamResp.Body)
 
 	tm.notifyComplete(transferID, true, "")
 	return nil
@@ -975,13 +1350,14 @@ type progressReader struct {
 	current    int64
 	transferID string
 	onProgress func(string, int64, int64)
+	throttle   progressThrottle
 }
 
 func (pr *progressReader) Read(p []byte) (int, error) {
 	n, err := pr.reader.Read(p)
 	if n > 0 {
 		pr.current += int64(n)
-		if pr.onProgress != nil {
+		if pr.onProgress != nil && pr.throttle.shouldEmit(time.Now(), pr.current, pr.total) {
 			pr.onProgress(pr.transferID, pr.current, pr.total)
 		}
 	}
@@ -1073,7 +1449,6 @@ func (tm *TransferManager) SendBatch(
 		tm.notifyComplete(batchID, false, err.Error())
 		return err
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		var errMsg string
@@ -1088,10 +1463,17 @@ func (tm *TransferManager) SendBatch(
 			body, _ := io.ReadAll(resp.Body)
 			errMsg = fmt.Sprintf("batch request rejected: HTTP %d (%s)", resp.StatusCode, string(body))
 		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
 		err := errors.New(errMsg)
 		tm.notifyComplete(batchID, false, errMsg)
 		return err
 	}
+	// Drain and close immediately so the first stream reuses this keep-alive TCP connection.
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	parallelSupported := resp.Header.Get(HeaderParallelSupported) == "1"
 
 	// Step 2: Stream each file sequentially
 	var batchTransferred int64
@@ -1127,9 +1509,25 @@ func (tm *TransferManager) SendBatch(
 			return err
 		}
 
-		streamURL := fmt.Sprintf("%s/v1/transfer/stream", targetBase)
 		fileIdx := idx + 1
 		fileBase := batchTransferred
+
+		if parallelSupported && src.FileSize >= ParallelMinFileSize {
+			if ra, ok := reader.(io.ReaderAt); ok {
+				err := tm.sendFileParallel(ctx, client, targetBase, ra, src.FileSize, src.FileID, batchID, src.FileID, src.FileName, fileIdx, totalFiles, fileBase, totalBytes)
+				if closer != nil {
+					_ = closer.Close()
+				}
+				if err != nil {
+					tm.notifyComplete(batchID, false, fmt.Sprintf("file %s failed: %v", src.FileName, err))
+					return err
+				}
+				batchTransferred += src.FileSize
+				continue
+			}
+		}
+
+		streamURL := fmt.Sprintf("%s/v1/transfer/stream", targetBase)
 
 		pw := &batchProgressReader{
 			reader:          reader,
@@ -1142,6 +1540,7 @@ func (tm *TransferManager) SendBatch(
 			batchTotal:      totalBytes,
 			onProgress:      tm.config.OnProgress,
 			onBatchProgress: tm.config.OnBatchProgress,
+			throttle:        progressThrottle{interval: ProgressThrottleInterval},
 		}
 
 		streamReq, err := http.NewRequestWithContext(ctx, http.MethodPost, streamURL, pw)
@@ -1179,6 +1578,7 @@ func (tm *TransferManager) SendBatch(
 			tm.notifyComplete(batchID, false, err.Error())
 			return err
 		}
+		_, _ = io.Copy(io.Discard, streamResp.Body)
 		_ = streamResp.Body.Close()
 
 		batchTransferred += src.FileSize
@@ -1200,28 +1600,343 @@ type batchProgressReader struct {
 	batchTotal      int64
 	onProgress      func(string, int64, int64)
 	onBatchProgress func(string, int, int, string, int64, int64, int64, int64)
+	throttle        progressThrottle
 }
 
 func (bpr *batchProgressReader) Read(p []byte) (int, error) {
 	n, err := bpr.reader.Read(p)
 	if n > 0 {
 		bpr.fileCurrent += int64(n)
-		currentBatchBytes := bpr.batchBase + bpr.fileCurrent
-		if bpr.onBatchProgress != nil {
-			bpr.onBatchProgress(
-				bpr.batchID,
-				bpr.fileIndex,
-				bpr.totalFiles,
-				bpr.fileName,
-				bpr.fileCurrent,
-				bpr.fileTotal,
-				currentBatchBytes,
-				bpr.batchTotal,
-			)
+		if bpr.throttle.shouldEmit(time.Now(), bpr.fileCurrent, bpr.fileTotal) {
+			currentBatchBytes := bpr.batchBase + bpr.fileCurrent
+			if bpr.onBatchProgress != nil {
+				bpr.onBatchProgress(
+					bpr.batchID,
+					bpr.fileIndex,
+					bpr.totalFiles,
+					bpr.fileName,
+					bpr.fileCurrent,
+					bpr.fileTotal,
+					currentBatchBytes,
+					bpr.batchTotal,
+				)
+			} else if bpr.onProgress != nil {
+				bpr.onProgress(bpr.batchID, currentBatchBytes, bpr.batchTotal)
+			}
 		}
-		if bpr.onProgress != nil {
-			bpr.onProgress(bpr.batchID, currentBatchBytes, bpr.batchTotal)
+	}
+	return n, err
+}
+
+func (tm *TransferManager) getOrCreateParallelSession(
+	key, batchID, fileID, transferID string,
+	offset, length int64,
+) (*parallelReceiveSession, string, int) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+
+	if sess, ok := tm.parallel[key]; ok {
+		if offset+length > sess.fileSize {
+			return nil, "chunk exceeds file size", http.StatusBadRequest
 		}
+		return sess, "", http.StatusOK
+	}
+
+	dlDir := tm.config.DownloadDir
+	var (
+		sess     *parallelReceiveSession
+		tempPath string
+	)
+
+	if batchID != "" {
+		batch, ok := tm.batches[batchID]
+		if !ok {
+			return nil, "batch not found or expired", http.StatusNotFound
+		}
+		fileItem, fileOk := batch.FilesRemaining[fileID]
+		if !fileOk {
+			return nil, "file not found in batch or already transferred", http.StatusNotFound
+		}
+		if offset+length > fileItem.FileSize {
+			return nil, "chunk exceeds file size", http.StatusBadRequest
+		}
+		tempPath = filepath.Join(dlDir, fmt.Sprintf(".%s-%s.part", batchID, fileID))
+		sess = &parallelReceiveSession{
+			key:          key,
+			notifyID:     batchID,
+			isBatch:      true,
+			batchID:      batchID,
+			fileID:       fileID,
+			fileName:     fileItem.FileName,
+			fileSize:     fileItem.FileSize,
+			expectedHash: fileItem.SHA256,
+			tempPath:     tempPath,
+			throttle:     progressThrottle{interval: ProgressThrottleInterval},
+			createdAt:    time.Now(),
+			batchFileIdx: batch.FileIndex + 1,
+			batchTotal:   len(batch.Manifest.Files),
+			batchBytes:   batch.TotalBytes,
+			batchBase:    batch.TransferredBytes,
+		}
+	} else {
+		req, ok := tm.pending[transferID]
+		if !ok {
+			return nil, "transfer request not found or expired", http.StatusNotFound
+		}
+		if offset+length > req.FileSize {
+			return nil, "chunk exceeds file size", http.StatusBadRequest
+		}
+		tempPath = filepath.Join(dlDir, fmt.Sprintf(".%s.part", transferID))
+		sess = &parallelReceiveSession{
+			key:          key,
+			notifyID:     transferID,
+			fileName:     req.FileName,
+			fileSize:     req.FileSize,
+			expectedHash: req.SHA256,
+			tempPath:     tempPath,
+			throttle:     progressThrottle{interval: ProgressThrottleInterval},
+			createdAt:    time.Now(),
+		}
+	}
+
+	if err := os.MkdirAll(dlDir, 0755); err != nil {
+		msg := fmt.Sprintf("cannot create download dir: %v", err)
+		if tm.config.OnTransferComplete != nil {
+			tm.config.OnTransferComplete(sess.notifyID, false, msg)
+		}
+		return nil, msg, http.StatusInternalServerError
+	}
+
+	tempFile, err := os.OpenFile(tempPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
+	if err != nil {
+		msg := fmt.Sprintf("cannot create temporary file: %v", err)
+		if tm.config.OnTransferComplete != nil {
+			tm.config.OnTransferComplete(sess.notifyID, false, msg)
+		}
+		return nil, msg, http.StatusInternalServerError
+	}
+	if err := tempFile.Truncate(sess.fileSize); err != nil {
+		_ = tempFile.Close()
+		_ = os.Remove(tempPath)
+		msg := fmt.Sprintf("cannot preallocate temporary file: %v", err)
+		if tm.config.OnTransferComplete != nil {
+			tm.config.OnTransferComplete(sess.notifyID, false, msg)
+		}
+		return nil, msg, http.StatusInternalServerError
+	}
+
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	sess.tempFile = tempFile
+	sess.ctx = sessCtx
+	sess.cancel = sessCancel
+
+	if !sess.isBatch {
+		delete(tm.pending, transferID)
+	}
+	tm.parallel[key] = sess
+	tm.cancels[sess.notifyID] = sessCancel
+	if sess.fileID != "" {
+		tm.cancels[sess.fileID] = sessCancel
+	}
+	return sess, "", http.StatusOK
+}
+
+func (tm *TransferManager) failParallelSession(sess *parallelReceiveSession, msg string) {
+	if sess == nil {
+		return
+	}
+	tm.mu.Lock()
+	if cur, ok := tm.parallel[sess.key]; ok && cur == sess {
+		delete(tm.parallel, sess.key)
+		delete(tm.cancels, sess.notifyID)
+		if sess.fileID != "" {
+			delete(tm.cancels, sess.fileID)
+		}
+	}
+	tm.mu.Unlock()
+
+	sess.abort(true)
+	sess.notifyOnce.Do(func() {
+		if tm.config.OnTransferComplete != nil {
+			tm.config.OnTransferComplete(sess.notifyID, false, msg)
+		}
+	})
+}
+
+func (tm *TransferManager) sendFileParallel(
+	ctx context.Context,
+	client *http.Client,
+	targetBase string,
+	ra io.ReaderAt,
+	fileSize int64,
+	transferID string,
+	batchID string,
+	fileID string,
+	fileName string,
+	batchFileIdx int,
+	batchTotalFiles int,
+	batchBase int64,
+	batchTotal int64,
+) error {
+	chunkCtx, chunkCancel := context.WithCancel(ctx)
+	defer chunkCancel()
+
+	var (
+		fileSent   atomic.Int64
+		progressMu sync.Mutex
+		throttle   = progressThrottle{interval: ProgressThrottleInterval}
+		errMu      sync.Mutex
+		firstErr   error
+		wg         sync.WaitGroup
+	)
+
+	setErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+		chunkCancel()
+	}
+
+	streams := ParallelStreams
+	chunkSize := fileSize / int64(streams)
+	if chunkSize <= 0 {
+		streams = 1
+		chunkSize = fileSize
+	}
+
+	chunkURL := targetBase + "/v1/transfer/chunk"
+	for i := 0; i < streams; i++ {
+		offset := int64(i) * chunkSize
+		length := chunkSize
+		if i == streams-1 {
+			length = fileSize - offset
+		}
+		if length <= 0 {
+			continue
+		}
+
+		wg.Add(1)
+		go func(off, ln int64) {
+			defer wg.Done()
+
+			body := &atomicProgressReader{
+				section:         io.NewSectionReader(ra, off, ln),
+				sent:            &fileSent,
+				progressMu:      &progressMu,
+				throttle:        &throttle,
+				isBatch:         batchID != "",
+				transferID:      transferID,
+				batchID:         batchID,
+				fileName:        fileName,
+				fileTotal:       fileSize,
+				batchFileIdx:    batchFileIdx,
+				batchTotalFiles: batchTotalFiles,
+				batchBase:       batchBase,
+				batchTotal:      batchTotal,
+				onProgress:      tm.config.OnProgress,
+				onBatchProgress: tm.config.OnBatchProgress,
+			}
+
+			req, err := http.NewRequestWithContext(chunkCtx, http.MethodPost, chunkURL, body)
+			if err != nil {
+				setErr(err)
+				return
+			}
+			req.Header.Set(HeaderTransferID, transferID)
+			req.Header.Set(HeaderChunkOffset, strconv.FormatInt(off, 10))
+			req.Header.Set(HeaderChunkLength, strconv.FormatInt(ln, 10))
+			req.Header.Set("Content-Type", "application/octet-stream")
+			if batchID != "" {
+				req.Header.Set(HeaderBatchID, batchID)
+				req.Header.Set(HeaderFileID, fileID)
+			}
+			req.ContentLength = ln
+
+			resp, err := client.Do(req)
+			if err != nil {
+				setErr(err)
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				respBody, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				setErr(fmt.Errorf("chunk failed: HTTP %d (%s)", resp.StatusCode, string(respBody)))
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}(offset, length)
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+
+	commitURL := targetBase + "/v1/transfer/commit"
+	commitReq, err := http.NewRequestWithContext(ctx, http.MethodPost, commitURL, nil)
+	if err != nil {
+		return err
+	}
+	commitReq.Header.Set(HeaderTransferID, transferID)
+	if batchID != "" {
+		commitReq.Header.Set(HeaderBatchID, batchID)
+		commitReq.Header.Set(HeaderFileID, fileID)
+	}
+
+	commitResp, err := client.Do(commitReq)
+	if err != nil {
+		return err
+	}
+	if commitResp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(commitResp.Body)
+		_ = commitResp.Body.Close()
+		return fmt.Errorf("commit failed: HTTP %d (%s)", commitResp.StatusCode, string(respBody))
+	}
+	_, _ = io.Copy(io.Discard, commitResp.Body)
+	_ = commitResp.Body.Close()
+	return nil
+}
+
+type atomicProgressReader struct {
+	section         *io.SectionReader
+	sent            *atomic.Int64
+	progressMu      *sync.Mutex
+	throttle        *progressThrottle
+	isBatch         bool
+	transferID      string
+	batchID         string
+	fileName        string
+	fileTotal       int64
+	batchFileIdx    int
+	batchTotalFiles int
+	batchBase       int64
+	batchTotal      int64
+	onProgress      func(string, int64, int64)
+	onBatchProgress func(string, int, int, string, int64, int64, int64, int64)
+}
+
+func (apr *atomicProgressReader) Read(p []byte) (int, error) {
+	n, err := apr.section.Read(p)
+	if n > 0 {
+		apr.sent.Add(int64(n))
+		apr.progressMu.Lock()
+		cur := min(apr.sent.Load(), apr.fileTotal)
+		if apr.throttle.shouldEmit(time.Now(), cur, apr.fileTotal) {
+			if apr.isBatch {
+				curBatch := apr.batchBase + cur
+				if apr.onBatchProgress != nil {
+					apr.onBatchProgress(apr.batchID, apr.batchFileIdx, apr.batchTotalFiles, apr.fileName, cur, apr.fileTotal, curBatch, apr.batchTotal)
+				} else if apr.onProgress != nil {
+					apr.onProgress(apr.batchID, curBatch, apr.batchTotal)
+				}
+			} else if apr.onProgress != nil {
+				apr.onProgress(apr.transferID, cur, apr.fileTotal)
+			}
+		}
+		apr.progressMu.Unlock()
 	}
 	return n, err
 }

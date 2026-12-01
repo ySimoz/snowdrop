@@ -13,17 +13,23 @@ const (
 
 // Transfer protocol constants
 const (
-	DefaultPort        = 52445
-	ProtocolVersion    = 1
-	BufferSize         = 64 * 1024 // 64 KB chunk size
-	HeaderTransferID   = "X-Transfer-ID"
-	HeaderFileName     = "X-File-Name"
-	HeaderFileSize     = "X-File-Size"
-	HeaderFileSHA256   = "X-File-SHA256"
-	HeaderSenderName   = "X-Sender-Name"
-	HeaderSenderNodeID = "X-Sender-Node-ID"
-	HeaderBatchID      = "X-Snowdrop-Batch-ID"
-	HeaderFileID       = "X-Snowdrop-File-ID"
+	DefaultPort              = 52445
+	ProtocolVersion          = 1
+	BufferSize               = 256 * 1024 // 256 KB chunk size
+	ProgressThrottleInterval = 100 * time.Millisecond
+	ParallelMinFileSize      = 4 * 1024 * 1024 // 4 MiB threshold for multi-stream transfer
+	ParallelStreams          = 4
+	HeaderTransferID         = "X-Transfer-ID"
+	HeaderFileName           = "X-File-Name"
+	HeaderFileSize           = "X-File-Size"
+	HeaderFileSHA256         = "X-File-SHA256"
+	HeaderSenderName         = "X-Sender-Name"
+	HeaderSenderNodeID       = "X-Sender-Node-ID"
+	HeaderBatchID            = "X-Snowdrop-Batch-ID"
+	HeaderFileID             = "X-Snowdrop-File-ID"
+	HeaderParallelSupported  = "X-Snowdrop-Parallel"
+	HeaderChunkOffset        = "X-Chunk-Offset"
+	HeaderChunkLength        = "X-Chunk-Length"
 )
 
 // Transfer approval decisions
@@ -52,13 +58,15 @@ type BatchManifest struct {
 
 // PeerInfo describes a reachable peer on the Tailnet
 type PeerInfo struct {
-	ID          string   `json:"id"`
-	HostName    string   `json:"hostName"`
-	DisplayName string   `json:"displayName"`
-	DNSName     string   `json:"dnsName"`
-	OS          string   `json:"os"`
-	IPAddresses []string `json:"ipAddresses"`
-	Online      bool     `json:"online"`
+	ID             string   `json:"id"`
+	HostName       string   `json:"hostName"`
+	DisplayName    string   `json:"displayName"`
+	DNSName        string   `json:"dnsName"`
+	OS             string   `json:"os"`
+	IPAddresses    []string `json:"ipAddresses"`
+	Online         bool     `json:"online"`
+	ConnectionType string   `json:"connectionType,omitempty"`
+	Relay          string   `json:"relay,omitempty"`
 }
 
 // EngineConfig holds configuration and callbacks for the core engine

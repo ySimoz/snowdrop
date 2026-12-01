@@ -33,7 +33,9 @@ data class PeerItem(
     val dnsName: String = "",
     val os: String = "",
     val ipAddresses: List<String> = emptyList(),
-    val online: Boolean = false
+    val online: Boolean = false,
+    val connectionType: String = "",
+    val relay: String = ""
 ) {
     val displayName: String
         get() = when {
@@ -45,6 +47,16 @@ data class PeerItem(
 
     val primaryIP: String?
         get() = ipAddresses.firstOrNull()
+
+    val connectionLabel: String?
+        get() {
+            if (!online) return null
+            return when (connectionType) {
+                "direct" -> "Direct"
+                "relay" -> if (relay.isNotBlank()) "Relay ($relay)" else "Relay"
+                else -> null
+            }
+        }
 }
 
 data class StagedFile(

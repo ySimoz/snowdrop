@@ -45,7 +45,7 @@ public final class SnowdropStore {
     private var eventTask: Task<Void, Never>?
     private var cachedAuthURL: String = ""
     private var isStarted = false
-    private var progressSamples: [String: (date: Date, bytes: Int64)] = [:]
+    private var progressSamples: [String: [(date: Date, bytes: Int64)]] = [:]
     private var incomingMetadata: [String: (senderName: String, fileName: String)] = [:]
     private var batchReceivedURLs: [String: [URL]] = [:]
     private var transferScopedURLs: [String: [URL]] = [:]
@@ -716,14 +716,26 @@ public final class SnowdropStore {
     }
 
     private func computeSpeed(transferID: String, currentBytes: Int64, now: Date) -> Double? {
-        guard let prev = progressSamples[transferID] else {
-            progressSamples[transferID] = (now, currentBytes)
+        var samples = progressSamples[transferID] ?? []
+        if let last = samples.last {
+            if now.timeIntervalSince(last.date) >= 0.2 {
+                samples.append((now, currentBytes))
+            }
+        } else {
+            samples.append((now, currentBytes))
+            progressSamples[transferID] = samples
             return nil
         }
-        let dt = now.timeIntervalSince(prev.date)
-        guard dt >= 0.5 else { return nil }
-        let delta = max(0, currentBytes - prev.bytes)
-        progressSamples[transferID] = (now, currentBytes)
+
+        while samples.count > 2 && now.timeIntervalSince(samples[1].date) >= 1.5 {
+            samples.removeFirst()
+        }
+        progressSamples[transferID] = samples
+
+        let anchor = samples[0]
+        let dt = now.timeIntervalSince(anchor.date)
+        guard dt >= 0.4 else { return nil }
+        let delta = max(0, currentBytes - anchor.bytes)
         return Double(delta) / dt
     }
 }

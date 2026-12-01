@@ -50,6 +50,8 @@ public struct PeerItem: Identifiable, Codable, Hashable, Sendable {
     public let os: String
     public let ipAddresses: [String]
     public let online: Bool
+    public let connectionType: String?
+    public let relay: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -59,6 +61,8 @@ public struct PeerItem: Identifiable, Codable, Hashable, Sendable {
         case os
         case ipAddresses
         case online
+        case connectionType
+        case relay
     }
 
     public init(
@@ -68,7 +72,9 @@ public struct PeerItem: Identifiable, Codable, Hashable, Sendable {
         dnsName: String = "",
         os: String = "",
         ipAddresses: [String] = [],
-        online: Bool
+        online: Bool,
+        connectionType: String? = nil,
+        relay: String? = nil
     ) {
         self.id = id
         self.hostName = hostName
@@ -77,6 +83,23 @@ public struct PeerItem: Identifiable, Codable, Hashable, Sendable {
         self.os = os
         self.ipAddresses = ipAddresses
         self.online = online
+        self.connectionType = connectionType
+        self.relay = relay
+    }
+
+    public var connectionLabel: String? {
+        guard online else { return nil }
+        switch connectionType {
+        case "direct":
+            return "Direct"
+        case "relay":
+            if let relay, !relay.isEmpty {
+                return "Relay (\(relay))"
+            }
+            return "Relay"
+        default:
+            return nil
+        }
     }
 
     public var displayName: String {

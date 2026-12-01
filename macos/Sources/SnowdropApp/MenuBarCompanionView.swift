@@ -243,9 +243,18 @@ struct MenuBarCompanionView: View {
                                 .foregroundStyle(.secondary)
                                 .accessibilityHidden(true)
 
-                            Text(peer.displayName)
-                                .font(.callout.weight(.medium))
-                                .lineLimit(1)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(peer.displayName)
+                                    .font(.callout.weight(.medium))
+                                    .lineLimit(1)
+
+                                if let connectionLabel = peer.connectionLabel {
+                                    Text(connectionLabel)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
 
                             Spacer()
 

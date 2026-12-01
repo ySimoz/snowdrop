@@ -352,7 +352,11 @@ private fun PeerCard(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (peer.online) "Online" else "Offline",
+                            text = if (peer.online) {
+                                peer.connectionLabel?.let { "Online · $it" } ?: "Online"
+                            } else {
+                                "Offline"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (peer.online) palette.textSecondary else palette.textMuted
                         )

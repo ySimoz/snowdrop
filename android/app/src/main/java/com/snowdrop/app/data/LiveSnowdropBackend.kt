@@ -258,7 +258,9 @@ class LiveSnowdropBackend(
                             dnsName = obj.optString("dnsName"),
                             os = obj.optString("os"),
                             ipAddresses = ips,
-                            online = obj.optBoolean("online", false)
+                            online = obj.optBoolean("online", false),
+                            connectionType = obj.optString("connectionType", ""),
+                            relay = obj.optString("relay", "")
                         )
                     )
                 }

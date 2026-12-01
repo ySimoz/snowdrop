@@ -115,7 +115,7 @@ private struct PeerRowView: View {
                                 .frame(width: 6, height: 6)
                                 .accessibilityHidden(true)
 
-                            Text(peer.online ? "Online" : "Offline")
+                            Text(peer.online ? (peer.connectionLabel.map { "Online · \($0)" } ?? "Online") : "Offline")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -129,7 +129,7 @@ private struct PeerRowView: View {
                     }
                 }
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(peer.displayName), \(peer.online ? "Online" : "Offline")\(peer.primaryIP.map { ", \($0)" } ?? "")")
+                .accessibilityLabel("\(peer.displayName), \(peer.online ? (peer.connectionLabel.map { "Online, \($0)" } ?? "Online") : "Offline")\(peer.primaryIP.map { ", \($0)" } ?? "")")
 
                 Spacer()
 

@@ -50,7 +50,7 @@ class SnowdropStore(
     private val activeTransferMap = LinkedHashMap<String, TransferItem>()
     private val incomingMetadata = mutableMapOf<String, Pair<String, String>>()
     private val batchSavedUris = mutableMapOf<String, String>()
-    private val progressSamples = mutableMapOf<String, Pair<Long, Long>>()
+    private val progressSamples = mutableMapOf<String, ArrayDeque<Pair<Long, Long>>>()
     private var cachedAuthUrl = ""
     private var isStarted = false
     private var eventJob: Job? = null
@@ -509,24 +509,30 @@ class SnowdropStore(
         totalBytes: Long,
         nowMs: Long
     ): Pair<Double, Double> {
-        val prev = progressSamples[transferId]
-        if (prev == null) {
-            progressSamples[transferId] = nowMs to bytesTransferred
+        val samples = progressSamples.getOrPut(transferId) { ArrayDeque() }
+        if (samples.isEmpty()) {
+            samples.addLast(nowMs to bytesTransferred)
             return 0.0 to 0.0
         }
-        val elapsedSec = (nowMs - prev.first).toDouble() / 1000.0
+        val last = samples.last()
+        if (nowMs - last.first >= 200L || (totalBytes > 0L && bytesTransferred >= totalBytes)) {
+            samples.addLast(nowMs to bytesTransferred)
+        }
+        while (samples.size > 2 && nowMs - samples[1].first >= 1_500L) {
+            samples.removeFirst()
+        }
+
+        val anchor = samples.first()
+        val elapsedSec = (nowMs - anchor.first).toDouble() / 1000.0
         if (elapsedSec < 0.25) {
             val existing = activeTransferMap[transferId]
             return (existing?.speedBytesPerSec ?: 0.0) to (existing?.etaSeconds ?: 0.0)
         }
-        val deltaBytes = (bytesTransferred - prev.second).coerceAtLeast(0L)
-        progressSamples[transferId] = nowMs to bytesTransferred
-        val instantSpeed = deltaBytes.toDouble() / elapsedSec
-        val priorSpeed = activeTransferMap[transferId]?.speedBytesPerSec ?: instantSpeed
-        val smoothed = if (priorSpeed > 0.0) (priorSpeed * 0.6 + instantSpeed * 0.4) else instantSpeed
+        val deltaBytes = (bytesTransferred - anchor.second).coerceAtLeast(0L)
+        val speed = deltaBytes.toDouble() / elapsedSec
         val remaining = (totalBytes - bytesTransferred).coerceAtLeast(0L)
-        val eta = if (smoothed > 10.0) remaining.toDouble() / smoothed else 0.0
-        return smoothed to eta
+        val eta = if (speed > 10.0) remaining.toDouble() / speed else 0.0
+        return speed to eta
     }
 
     private fun publishActiveTransfers() {

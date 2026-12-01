@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"regexp"
 	"runtime"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"tailscale.com/client/local"
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
 
@@ -24,6 +27,7 @@ type Engine struct {
 	tsServer    *tsnet.Server
 	listener    net.Listener
 	httpSrv     *http.Server
+	httpClient  *http.Client
 	transfers   *TransferManager
 	trustStore  *TrustStore
 	ctx         context.Context
@@ -36,6 +40,7 @@ type Engine struct {
 	lastPeers   string
 	peerNamesMu sync.RWMutex
 	peerNames   map[string]string
+	warmedPeers map[string]time.Time
 }
 
 // NewEngine initializes a Snowdrop engine instance
@@ -61,13 +66,14 @@ func NewEngine(cfg *EngineConfig) (*Engine, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	return &Engine{
-		config:     cfg,
-		transfers:  tm,
-		trustStore: ts,
-		ctx:        ctx,
-		cancel:     cancel,
-		status:     StatusDisconnected,
-		peerNames:  make(map[string]string),
+		config:      cfg,
+		transfers:   tm,
+		trustStore:  ts,
+		ctx:         ctx,
+		cancel:      cancel,
+		status:      StatusDisconnected,
+		peerNames:   make(map[string]string),
+		warmedPeers: make(map[string]time.Time),
 	}, nil
 }
 
@@ -240,18 +246,23 @@ func (e *Engine) monitorStatus() {
 	}
 }
 
-func (e *Engine) syncPeers(st any) {
-	lc, err := e.tsServer.LocalClient()
-	if err != nil {
-		return
-	}
-	ipnSt, err := lc.Status(e.ctx)
-	if err != nil || ipnSt == nil {
-		return
+func (e *Engine) syncPeers(st *ipnstate.Status) {
+	ipnSt := st
+	if ipnSt == nil {
+		lc, err := e.tsServer.LocalClient()
+		if err != nil {
+			return
+		}
+		var statusErr error
+		ipnSt, statusErr = lc.Status(e.ctx)
+		if statusErr != nil || ipnSt == nil {
+			return
+		}
 	}
 
 	var snowdropPeers []PeerInfo
 	var otherPeers []PeerInfo
+	now := time.Now()
 	for _, pk := range ipnSt.Peers() {
 		peer := ipnSt.Peer[pk]
 		if peer == nil {
@@ -274,6 +285,8 @@ func (e *Engine) syncPeers(st any) {
 			primaryIP = ips[0]
 		}
 
+		connType, relay := peerConnectionInfo(peer)
+
 		displayName := cleanHostName
 		if isSnowdrop {
 			e.peerNamesMu.RLock()
@@ -288,18 +301,33 @@ func (e *Engine) syncPeers(st any) {
 					go e.fetchPeerInfo(primaryIP)
 				}
 			}
+
+			if peer.Online && primaryIP != "" && connType == "" {
+				e.peerNamesMu.Lock()
+				lastWarm := e.warmedPeers[primaryIP]
+				shouldWarm := lastWarm.IsZero() || now.Sub(lastWarm) >= 30*time.Second
+				if shouldWarm {
+					e.warmedPeers[primaryIP] = now
+				}
+				e.peerNamesMu.Unlock()
+				if shouldWarm {
+					e.startWarmPeerPath(primaryIP)
+				}
+			}
 		} else {
 			displayName = humanizeHostname(cleanHostName)
 		}
 
 		info := PeerInfo{
-			ID:          string(peer.ID),
-			HostName:    cleanHostName,
-			DisplayName: displayName,
-			DNSName:     strings.TrimSuffix(peer.DNSName, "."),
-			OS:          peer.OS,
-			IPAddresses: ips,
-			Online:      peer.Online,
+			ID:             string(peer.ID),
+			HostName:       cleanHostName,
+			DisplayName:    displayName,
+			DNSName:        strings.TrimSuffix(peer.DNSName, "."),
+			OS:             peer.OS,
+			IPAddresses:    ips,
+			Online:         peer.Online,
+			ConnectionType: connType,
+			Relay:          relay,
 		}
 
 		if isSnowdrop {
@@ -356,9 +384,15 @@ func (e *Engine) Stop() {
 	if e.listener != nil {
 		_ = e.listener.Close()
 	}
+	client := e.httpClient
+	e.httpClient = nil
 	tsSrv := e.tsServer
 	startDone := e.tsStartDone
 	e.mu.Unlock()
+
+	if client != nil {
+		client.CloseIdleConnections()
+	}
 
 	go func() {
 		if startDone != nil {
@@ -384,9 +418,15 @@ func (e *Engine) StopAndWait(timeout time.Duration) {
 	if e.listener != nil {
 		_ = e.listener.Close()
 	}
+	client := e.httpClient
+	e.httpClient = nil
 	tsSrv := e.tsServer
 	startDone := e.tsStartDone
 	e.mu.Unlock()
+
+	if client != nil {
+		client.CloseIdleConnections()
+	}
 
 	done := make(chan struct{})
 	go func() {
@@ -419,16 +459,121 @@ func (e *Engine) NotifyTransferComplete(transferID string, success bool, errorMs
 	}
 }
 
-// SendFile initiates an outbound file transfer to a peer IP
-func (e *Engine) SendFile(peerIP string, filePath string, transferID string) error {
+// transferHTTPClient returns a shared HTTP client tuned for bulk transfers over tsnet.
+func (e *Engine) transferHTTPClient() *http.Client {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.httpClient != nil {
+		return e.httpClient
+	}
+	if e.tsServer == nil {
+		return nil
+	}
+	tr := &http.Transport{
+		DialContext:           e.tsServer.Dial,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		WriteBufferSize:       BufferSize,
+		ReadBufferSize:        BufferSize,
+		DisableCompression:    true,
+	}
+	e.httpClient = &http.Client{Transport: tr}
+	return e.httpClient
+}
+
+func closedChan() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+// startWarmPeerPath sends lightweight disco pings so Tailscale punches a direct UDP path before bulk TCP starts.
+func (e *Engine) startWarmPeerPath(peerIP string) <-chan struct{} {
+	addr, err := netip.ParseAddr(peerIP)
+	if err != nil {
+		return closedChan()
+	}
 	e.mu.Lock()
 	tsSrv := e.tsServer
 	e.mu.Unlock()
 	if tsSrv == nil {
+		return closedChan()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		lc, err := tsSrv.LocalClient()
+		if err != nil {
+			return
+		}
+		pingCtx, cancel := context.WithTimeout(e.ctx, 1500*time.Millisecond)
+		defer cancel()
+
+		gotPong := false
+		for i := 0; i < 3; i++ {
+			pr, err := lc.Ping(pingCtx, addr, tailcfg.PingDisco)
+			if err == nil && pr != nil {
+				gotPong = true
+				if pr.Endpoint != "" {
+					break
+				}
+			}
+			if i < 2 {
+				select {
+				case <-pingCtx.Done():
+					i = 3
+				case <-time.After(250 * time.Millisecond):
+				}
+			}
+		}
+		if gotPong {
+			go e.syncPeers(nil)
+		}
+	}()
+	return done
+}
+
+func (e *Engine) waitWarmPeerPath(done <-chan struct{}, maxWait time.Duration) {
+	if done == nil || maxWait <= 0 {
+		return
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-e.ctx.Done():
+	case <-timer.C:
+	}
+}
+
+func peerConnectionInfo(peer *ipnstate.PeerStatus) (connType, relay string) {
+	if peer == nil || !peer.Online {
+		return "", ""
+	}
+	if peer.CurAddr != "" {
+		return "direct", ""
+	}
+	if peer.PeerRelay != "" {
+		return "relay", "peer"
+	}
+	if peer.Active && peer.Relay != "" {
+		return "relay", peer.Relay
+	}
+	return "", ""
+}
+
+// SendFile initiates an outbound file transfer to a peer IP
+func (e *Engine) SendFile(peerIP string, filePath string, transferID string) error {
+	client := e.transferHTTPClient()
+	if client == nil {
 		e.NotifyTransferComplete(transferID, false, "engine not started")
 		return errors.New("engine not started")
 	}
-	client := tsSrv.HTTPClient()
+	warmDone := e.startWarmPeerPath(peerIP)
+	e.waitWarmPeerPath(warmDone, 800*time.Millisecond)
 	sanitizedName := sanitizeHostname(e.config.DeviceName)
 	serverHostname := fmt.Sprintf("snowdrop-%s", sanitizedName)
 	return e.transfers.SendFile(e.ctx, client, peerIP, e.config.Port, filePath, transferID, serverHostname)
@@ -436,14 +581,13 @@ func (e *Engine) SendFile(peerIP string, filePath string, transferID string) err
 
 // SendBatch initiates an outbound multi-file batch transfer to a peer IP
 func (e *Engine) SendBatch(peerIP string, batchID string, files []BatchSendSource) error {
-	e.mu.Lock()
-	tsSrv := e.tsServer
-	e.mu.Unlock()
-	if tsSrv == nil {
+	client := e.transferHTTPClient()
+	if client == nil {
 		e.NotifyTransferComplete(batchID, false, "engine not started")
 		return errors.New("engine not started")
 	}
-	client := tsSrv.HTTPClient()
+	warmDone := e.startWarmPeerPath(peerIP)
+	e.waitWarmPeerPath(warmDone, 800*time.Millisecond)
 	sanitizedName := sanitizeHostname(e.config.DeviceName)
 	serverHostname := fmt.Sprintf("snowdrop-%s", sanitizedName)
 	return e.transfers.SendBatch(e.ctx, client, peerIP, e.config.Port, batchID, files, serverHostname)
@@ -567,17 +711,14 @@ func humanizeHostname(name string) string {
 }
 
 func (e *Engine) fetchPeerInfo(ip string) {
-	e.mu.Lock()
-	tsSrv := e.tsServer
-	e.mu.Unlock()
-	if tsSrv == nil {
+	client := e.transferHTTPClient()
+	if client == nil {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(e.ctx, 2*time.Second)
 	defer cancel()
 
-	client := tsSrv.HTTPClient()
 	url := fmt.Sprintf("http://%s:%d/v1/info", ip, e.config.Port)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
